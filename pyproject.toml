@@ -1,0 +1,17 @@
+[project]
+name = "argus-leaks"
+version = "0.1.0"
+description = "Git geçmişinde unutulmuş API anahtarlarını ve şifreleri bulan, hâlâ aktif olup olmadığını gösteren güvenlik aracı"
+requires-python = ">=3.9"
+dependencies = [
+    "gitpython",
+    "rich",
+    "click",
+]
+
+[project.scripts]
+argus-leaks = "argus_leaks.main:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
