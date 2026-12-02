@@ -1,5 +1,7 @@
 # Argus
 
+Yanlışlıkla bir API anahtarını veya şifreyi GitHub'a mı gönderdin? Argus, bunu bulur ve hâlâ risk altında olup olmadığını söyler.
+
 Bir GitHub reposunun git geçmişini tarar; unutulmuş API anahtarı, şifre ve token gibi sızıntıları bulur, bunların hâlâ güncel kodda aktif mi yoksa geçmişte mi kaldığını gösterir.
 
 Yanlış alarmları azaltmaya çalışır, ama hiçbir tarayıcı bunu tamamen garanti edemez.
