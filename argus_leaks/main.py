@@ -3,7 +3,9 @@ import tempfile
 import shutil
 import re
 import os
+import math
 import atexit
+from collections import Counter
 from git import Repo
 from rich.console import Console
 from rich.table import Table
@@ -11,9 +13,17 @@ from rich.table import Table
 console = Console()
 
 # 5 MB'tan büyük dosyaları atlıyoruz — gerçek kod/config dosyaları
-# neredeyse hiçbir zaman bu kadar büyük olmaz, büyük olanlar genelde
-# resim/video/binary dosyalardır ve taramamıza gerek yoktur.
+# neredeyse hiçbir zaman bu kadar büyük olmaz.
 MAKS_DOSYA_BOYUTU = 5 * 1024 * 1024  # 5 MB, bayt cinsinden
+
+# Entropi eşiği: bir yazının "ne kadar rastgele göründüğünü" ölçen
+# sayı bu değerin üzerindeyse, "şüpheli" sayıyoruz.
+ENTROPI_ESIGI = 4.0
+
+# Bir değişkene atanmış, en az 20 karakterlik herhangi bir yazıyı
+# yakalayan genel bir desen. Bilinen kalıpların hiçbirine uymayan
+# ama "rastgele görünen" değerleri bulmak için kullanılıyor.
+GENEL_DEGER_DESENI = re.compile(r"=\s*['\"]([A-Za-z0-9+/=_\-]{20,})['\"]")
 
 # Her kalıp, belirli bir servisin veya genel bir sızıntı türünün
 # bilinen, sektörde kabul görmüş yazım formatına göre oluşturuldu.
@@ -22,12 +32,16 @@ PATTERNS = {
     "AWS Access Key": re.compile(r"AKIA[0-9A-Z]{16}"),
     "AWS Secret Key (olası)": re.compile(r"(?i)aws_secret_access_key\s*=\s*['\"][A-Za-z0-9/+=]{40}['\"]"),
     "Google API Key": re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
+    "DigitalOcean Personal Access Token": re.compile(r"dop_v1_[a-f0-9]{64}"),
+    "HashiCorp Vault Token": re.compile(r"hvs\.[A-Za-z0-9_\-]{24,}"),
 
     # --- Kod barındırma / paket servisleri ---
     "GitHub Personal Access Token": re.compile(r"gh[pousr]_[A-Za-z0-9]{36}"),
     "GitHub Fine-Grained Token": re.compile(r"github_pat_[A-Za-z0-9_]{22,}"),
     "npm Token": re.compile(r"npm_[A-Za-z0-9]{36}"),
     "PyPI Token": re.compile(r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,}"),
+    "RubyGems API Key": re.compile(r"rubygems_[a-f0-9]{48}"),
+    "Docker Hub Personal Access Token": re.compile(r"dckr_pat_[A-Za-z0-9_\-]{27,}"),
 
     # --- İletişim / mesajlaşma servisleri ---
     "Slack Token": re.compile(r"xox[baprs]-[0-9A-Za-z\-]{10,}"),
@@ -35,36 +49,78 @@ PATTERNS = {
     "Twilio Account SID": re.compile(r"AC[a-f0-9]{32}"),
     "SendGrid API Key": re.compile(r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}"),
     "Mailgun API Key": re.compile(r"key-[a-f0-9]{32}"),
+    "Discord Bot Token": re.compile(r"[MN][A-Za-z0-9]{23}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27}"),
 
     # --- Ödeme servisleri ---
     "Stripe Secret Key": re.compile(r"sk_(live|test)_[A-Za-z0-9]{24,}"),
+    "Square Access Token": re.compile(r"sq0atp-[0-9A-Za-z\-_]{22}"),
+    "Square OAuth Secret": re.compile(r"sq0csp-[0-9A-Za-z\-_]{43}"),
+
+    # --- Sosyal medya / platform ---
+    "Facebook Access Token": re.compile(r"EAACEdEose0cBA[0-9A-Za-z]{20,}"),
+    "Shopify Access Token": re.compile(r"shpat_[a-fA-F0-9]{32}"),
+    "Shopify Custom App Token": re.compile(r"shpca_[a-fA-F0-9]{32}"),
+
+    # --- Geliştirici araçları ---
+    "Okta API Token": re.compile(r"00[a-zA-Z0-9_\-]{40}"),
+    "New Relic API Key": re.compile(r"NRAK-[A-Z0-9]{27}"),
+    "Notion Integration Token": re.compile(r"secret_[A-Za-z0-9]{43}"),
+    "OpenAI API Key": re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    "Postman API Key": re.compile(r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}"),
+    "Sentry Auth Token": re.compile(r"sntrys_[A-Za-z0-9_]{40,}"),
+    "Linear API Key": re.compile(r"lin_api_[A-Za-z0-9]{40}"),
 
     # --- Kimlik doğrulama / genel token türleri ---
     "JWT Token": re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
     "Özel Anahtar Dosyası (Private Key)": re.compile(r"-----BEGIN (RSA |EC |OPENSSH |)PRIVATE KEY-----"),
 
-    # --- Veritabanı bağlantı adresleri (içinde kullanıcı adı + şifre geçen) ---
+    # --- Veritabanı bağlantı adresleri ---
     "Veritabanı Bağlantı Adresi": re.compile(r"(?i)(postgres|postgresql|mysql|mongodb(\+srv)?)://[^:\s]+:[^@\s]+@"),
+
+    # --- Bağlama (context) bazlı kalıplar: değişken ismi + hex anahtar ---
+    "Datadog API Key": re.compile(r"(?i)(dd_api_key|datadog_api_key)\s*=\s*['\"][a-f0-9]{32}['\"]"),
+    "Algolia Admin API Key": re.compile(r"(?i)algolia_admin_key\s*=\s*['\"][a-f0-9]{32}['\"]"),
 
     # --- Genel, servise özel olmayan kalıp ---
     "Genel şifre/anahtar ataması": re.compile(r"(?i)(api_key|secret|password|token)\s*=\s*['\"][^'\"]{6,}['\"]"),
 }
 
 
+def shannon_entropy(metin):
+    """
+    Bir yazının ne kadar "rastgele" göründüğünü sayısal olarak ölçer.
+    Sıradan kelimeler/cümleler genelde 3'ün altında kalır; rastgele
+    üretilmiş anahtarlar genelde 4'ün üzerine çıkar.
+    """
+    if not metin:
+        return 0.0
+    sayac = Counter(metin)
+    toplam = len(metin)
+    entropi = 0.0
+    for adet in sayac.values():
+        olasilik = adet / toplam
+        entropi -= olasilik * math.log2(olasilik)
+    return entropi
+
+
 def guvenli_temizle(klasor_yolu):
     """
-    Geçici klasörü siler. Zaten silinmişse (örneğin önceki bir
-    temizlik sırasında) hata vermeden sessizce devam eder.
+    Geçici klasörü siler. Zaten silinmişse hata vermeden devam eder.
     """
     if os.path.exists(klasor_yolu):
         shutil.rmtree(klasor_yolu, ignore_errors=True)
 
 
-def guncel_halde_var_mi(repo, dosya_yolu, desen):
+def guncel_halde_var_mi(repo, dosya_yolu, kontrol_fonksiyonu):
+    """
+    Verilen dosyanın, reponun GÜNCEL (en son) halinde hâlâ var olup
+    olmadığını, ve varsa kontrol_fonksiyonu'nun hâlâ doğru dönüp
+    dönmediğini kontrol eder.
+    """
     try:
         son_commit = repo.head.commit
         icerik = son_commit.tree[dosya_yolu].data_stream.read().decode("utf-8", errors="ignore")
-        return bool(desen.search(icerik))
+        return kontrol_fonksiyonu(icerik)
     except KeyError:
         return False
     except Exception:
@@ -85,7 +141,6 @@ def sizinti_ara(repo_path):
             if item.type != "blob":
                 continue
 
-            # Büyük dosyaları atlıyoruz — hem hız hem güvenlik için.
             if item.size > MAKS_DOSYA_BOYUTU:
                 atlanan_buyuk_dosya_sayisi += 1
                 continue
@@ -95,6 +150,7 @@ def sizinti_ara(repo_path):
             except Exception:
                 continue
 
+            # --- 1. Bilinen, servise özel kalıpları kontrol et ---
             for isim, desen in PATTERNS.items():
                 if desen.search(content):
                     anahtar = (item.path, isim)
@@ -102,7 +158,9 @@ def sizinti_ara(repo_path):
                         continue
                     gorulen.add(anahtar)
 
-                    hala_aktif = guncel_halde_var_mi(repo, item.path, desen)
+                    hala_aktif = guncel_halde_var_mi(
+                        repo, item.path, lambda icerik, d=desen: bool(d.search(icerik))
+                    )
 
                     bulunan_sizintilar.append({
                         "commit": commit.hexsha[:7],
@@ -111,6 +169,30 @@ def sizinti_ara(repo_path):
                         "tur": isim,
                         "aktif": hala_aktif,
                     })
+
+            # --- 2. Bilinen hiçbir kalıba uymayan ama "rastgele görünen" değerleri bul ---
+            for deger_match in GENEL_DEGER_DESENI.finditer(content):
+                deger = deger_match.group(1)
+
+                if shannon_entropy(deger) < ENTROPI_ESIGI:
+                    continue
+
+                anahtar = (item.path, "Yüksek Entropili Olası Sızıntı (Bilinmeyen Tür)")
+                if anahtar in gorulen:
+                    continue
+                gorulen.add(anahtar)
+
+                hala_aktif = guncel_halde_var_mi(
+                    repo, item.path, lambda icerik, d=deger: d in icerik
+                )
+
+                bulunan_sizintilar.append({
+                    "commit": commit.hexsha[:7],
+                    "tarih": commit.committed_datetime.strftime("%Y-%m-%d"),
+                    "dosya": item.path,
+                    "tur": "Yüksek Entropili Olası Sızıntı (Bilinmeyen Tür)",
+                    "aktif": hala_aktif,
+                })
 
     if bulunan_sizintilar:
         console.print(f"\n[bold red]{len(bulunan_sizintilar)} olası sızıntı bulundu:[/bold red]\n")
@@ -134,6 +216,10 @@ def sizinti_ara(repo_path):
         aktif_sayisi = sum(1 for s in bulunan_sizintilar if s["aktif"])
         if aktif_sayisi > 0:
             console.print(f"\n[bold red]Dikkat:[/bold red] {aktif_sayisi} sızıntı hâlâ güncel kodda duruyor. Bunları hemen iptal etmeni/değiştirmeni öneririm.")
+
+        entropi_sayisi = sum(1 for s in bulunan_sizintilar if s["tur"] == "Yüksek Entropili Olası Sızıntı (Bilinmeyen Tür)")
+        if entropi_sayisi > 0:
+            console.print(f"[dim]Not: {entropi_sayisi} bulgu, bilinen bir servise uymadığı için sadece 'rastgele görünüyor' diye işaretlendi — elle kontrol etmen önerilir.[/dim]")
     else:
         console.print("[bold green]Hiçbir sızıntı bulunamadı.[/bold green]")
 
@@ -148,9 +234,6 @@ def main(repo_url):
         console.print(f"[bold green]Taranacak repo:[/bold green] {repo_url}")
         temp_dir = tempfile.mkdtemp()
 
-        # atexit: program nasıl kapanırsa kapansın (normal bitiş, hata,
-        # ya da kullanıcı Ctrl+C'ye bassa bile), bu fonksiyon mutlaka
-        # çalışır ve geçici klasörü siler. finally'den daha güvenilir.
         atexit.register(guvenli_temizle, temp_dir)
 
         try:
